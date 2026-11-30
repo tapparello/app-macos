@@ -122,7 +122,8 @@ enum PairFailureReason: Error {
 
 // Enrollment status notifications (from device)
 // Must match firmware fingerprint.h fp_enroll_event_t
-// Single-slot enrollment: 6 captures (mode-1 broad coverage) → merge → store
+// Single-slot enrollment: 5 spread captures (mode 1) + 1 "back to center" → merge → store
+// `.failed` 帧的 current 字段是失败原因（EnrollFailReason），不是采集计数。
 enum EnrollEvent: UInt8 {
     case waiting = 0x00
     case captured = 0x01
@@ -2412,6 +2413,25 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
 
+        // 固件 1.9.0 起，同一种拒绝改回 [PAIR_INIT][0xFF]（long_op_reject），不再是
+        // 裸 0xE1。它在等按键阶段是通知，不是 PAIR_INIT 的应答：长度不够 34，上面
+        // 的公钥分支不认，原来一路漏到 45s 外层超时，报成「没有按下按钮」，自动
+        // 重试也没走到。make_key 本身失败时固件回的也是这两个字节，分不开；链路
+        // 拒绝是实际会遇到的那一种，按它处理，重试对两者都合理。
+        // WAIT_BUTTON 是直接应答，正常不会到这里；重发时可能到，排除掉。
+        if data[0] == ImmurokCommand.pairInit.rawValue && data.count == 2,
+           data[1] != ImmurokStatus.errWaitButton.rawValue,
+           let cb = self.pendingPairButton {
+            let code = data[1]
+            NSLog("BLEManager: PAIR_INIT aborted by device during button wait: 0x%02x", code)
+            Task { @MainActor in
+                LogManager.shared.log("Pairing aborted by device after button press (0x\(String(format: "%02x", code)))")
+            }
+            self.pendingPairButton = nil
+            cb(.failure(code == ImmurokStatus.errUnknown.rawValue ? .linkParams : .generic))
+            return
+        }
+
         // Long-press lock-screen request from device (no payload, single byte).
         // Independent of any preceding 0x21 — AppDelegate decides whether to
         // ignore (screen already locked) or execute (screen unlocked).
@@ -2623,9 +2643,13 @@ extension BLEManager: CBPeripheralDelegate {
                 }
             }
 
+            // 失败帧的 current 字节是原因码（固件 1.8.9+），只有 0xFF 帧带。
+            let reported = event == .failed
+                ? EnrollFailReason.fromFrame(status: status, byte2: current) : current
+
             DispatchQueue.main.async { [weak self] in
-                self?.onEnrollStatus?(event, current, total)
-                BLEManager.broadcastEnrollStatus(event, current: current, total: total)
+                self?.onEnrollStatus?(event, reported, total)
+                BLEManager.broadcastEnrollStatus(event, current: reported, total: total)
             }
             return
         }

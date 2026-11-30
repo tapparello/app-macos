@@ -173,6 +173,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         BLEManager.shared.stop()
     }
 
+    /// App 已在运行时用户再次打开它（Finder / Launchpad / Spotlight / `open`）。
+    /// immurok 是 LSUIElement App，没有 Dock 图标，菜单栏图标又可能被刘海或
+    /// 其他图标挤掉——不少用户找不到入口，于是反复双击 App 却毫无反应。
+    /// 这里把「再次打开」当成「我要找设置」：直接弹出设置窗口。
+    /// 不带 tab：窗口已开着时保留用户当前所在的页。
+    /// 返回 false：已自行处理，不走 AppKit/SwiftUI 的默认 reopen 行为。
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        NSLog("Reopen requested while running, showing settings window")
+        NotificationCenter.default.post(name: .openSettingsWindow, object: nil)
+        return false
+    }
+
     // App should not terminate when window is closed (menu bar app)
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return false
@@ -968,52 +980,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// 把 Automation 条目的密码注入已识别的密码框并按条目策略提交。条目没存密码返回 false（未做任何输入）。
+    /// 注入步骤本身在 AutomationInjection（与 Automation 页的测试按钮共用）。
     @MainActor @discardableResult
     private func injectAutomationSecret(item: AutomationItem, field: AXUIElement, sheet: AXUIElement) -> Bool {
-        guard let pw = ImmurokSecurity.shared.loadSecret(service: item.secretService) else { return false }
-        LogManager.shared.log("[inject] secure field (\(item.name)) strategy=\(item.submitStrategy)")
+        guard AutomationInjection.injectSecret(item: item, field: field, sheet: sheet) else { return false }
         lastAuthFlowAt = Date()
-        let injector = AuthInjector()
-        injector.focus(field)
-        injector.inject(pw, into: field)
-        // rightArrow(1Password) / belowButton(Bitwarden) 是 Chromium 网页表单：需专用提交
-        //（鼠标点击解锁按钮，SEI 拦回车、AXPress 空操作）+ 稍长延时；Apple 原生框走通用 submit。
-        let isWeb = (item.submitStrategy == .rightArrow || item.submitStrategy == .belowButton)
-        DispatchQueue.main.asyncAfter(deadline: .now() + (isWeb ? 0.3 : 0.15)) {
-            switch item.submitStrategy {
-            case .rightArrow:  injector.submitOnePassword(field: field, container: sheet)
-            case .belowButton: injector.submitBitwarden(field: field, container: sheet)
-            default:           injector.submit(container: sheet, field: field)
-            }
-        }
         return true
     }
 
     /// 向 coreautha 密码页注入登录密码并点默认按钮。
     private func injectLocalAuthPassword(_ pw: String, field: AXUIElement, window: AXUIElement) {
-        let injector = AuthInjector()
-        injector.focus(field)
-        injector.inject(pw, into: field)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            injector.submit(container: window, field: field)
-        }
+        AutomationInjection.injectLocalAuthPassword(pw, field: field, window: window)
     }
 
-    /// 按下「使用密码…」后轮询密码框出现（实测 <300ms 原地切换），出现即注入。
-    /// 每 100ms 一次、最多 1.5s；超时或对话框消失/签名不过则放弃，不做任何输入。
+    /// 按下「使用密码…」后轮询密码框出现，出现即注入（见 AutomationInjection）。
     private func awaitLocalAuthPasswordField(_ pw: String, attempt: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self else { return }
-            switch AuthContextDetector().localAuthDialog() {
-            case .ready(let field, let window):
-                LogManager.shared.log("LocalAuthentication password page ready (+\((attempt + 1) * 100)ms) → inject login password")
-                self.lastAuthFlowAt = Date()
-                self.injectLocalAuthPassword(pw, field: field, window: window)
-            case .touchID where attempt < 14:
-                self.awaitLocalAuthPasswordField(pw, attempt: attempt + 1)
-            default:
-                LogManager.shared.log("LocalAuthentication password page did not appear → give up")
-            }
+        AutomationInjection.awaitLocalAuthPasswordField(pw, attempt: attempt) { [weak self] injected in
+            if injected { self?.lastAuthFlowAt = Date() }
         }
     }
 
