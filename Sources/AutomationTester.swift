@@ -192,6 +192,27 @@ final class AutomationTester: ObservableObject {
                     AuthInjector().driveAppStore(confirmSheet: sheet, secret: pw) { cont.resume(returning: $0) }
                 }
             }
+        case .safariAutoFillTouchID(let hit, let button):
+            // Same two-step as the real touch path: press "Enter Password…", then inject into the password field Safari swaps in.
+            guard ImmurokSecurity.shared.loadSecret(service: hit.secretService) != nil else { return nil }
+            LogManager.shared.log("[automation-test] Safari AutoFill Touch ID sheet → press 'Enter Password…'")
+            var safariPID: pid_t = 0
+            AXUIElementGetPid(button, &safariPID)
+            guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { return nil }
+            return Task {
+                for _ in 0..<15 {   // up to ~1.5s
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    if case .secureField(let next, let field, let sheet) = AuthContextDetector().detectFocusedSecureField(),
+                       next.id == hit.id {
+                        var fieldPID: pid_t = 0
+                        AXUIElementGetPid(field, &fieldPID)
+                        guard fieldPID == safariPID else { continue }
+                        return AutomationInjection.injectSecret(item: next, field: field, sheet: sheet)
+                    }
+                }
+                LogManager.shared.log("[automation-test] password field did not appear after 'Enter Password…'")
+                return false
+            }
         case .none:
             return nil
         }
