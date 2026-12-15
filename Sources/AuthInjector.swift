@@ -183,8 +183,24 @@ struct AuthInjector {
     /// 读取容器（及其所在窗口）的 `AXDefaultButton`——回车会触发的按钮。
     private func defaultButton(near el: AXUIElement) -> AXUIElement? {
         if let b = axElement(el, "AXDefaultButton") { return b }
-        if let win = enclosingWindow(of: el), let b = axElement(win, "AXDefaultButton") { return b }
+        // 窗口的默认按钮必须在容器内：macOS 27.3 的 Safari 窗口自带默认按钮 'Keep On'，
+        // 不在 AutoFill sheet 里，按下去 sheet 不会提交。
+        if let win = enclosingWindow(of: el), let b = axElement(win, "AXDefaultButton"),
+           isDescendant(b, of: el) { return b }
         return nil
+    }
+
+    private func isDescendant(_ el: AXUIElement, of ancestor: AXUIElement) -> Bool {
+        var current: AXUIElement? = el
+        var depth = 0
+        while let node = current, depth < 12 {
+            if CFEqual(node, ancestor) { return true }
+            var parentRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parentRef)
+            current = (parentRef.flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil })
+            depth += 1
+        }
+        return false
     }
 
     /// 读取容器（及其所在窗口）的 `AXCancelButton`——即使按钮本身缺 subrole，
